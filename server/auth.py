@@ -1,7 +1,7 @@
-"""Password and session checks for the Grenville playtest. Only Caddy connects."""
+"""Independent password/session gates for Fieldwork pages. Only Caddy connects."""
+import argparse
 import os
 import secrets
-import sys
 from collections import deque
 from getpass import getpass
 from http.cookies import CookieError, SimpleCookie
@@ -18,34 +18,39 @@ ORIGIN = "https://fieldwork.mynetgear.com"
 COOKIE = "__Host-grenville"
 LIFETIME = 12 * 60 * 60
 HASHER = PasswordHasher(time_cost=2, memory_cost=19456, parallelism=1, hash_len=32)
+SITES = {
+    "grenville": (COOKIE, "/", "/logout", "/download/", "invite.html"),
+    "rickfiles": ("__Host-rickfiles", "/rickfiles/login", "/rickfiles/logout", "/rickfiles/", "rickfiles-invite.html"),
+}
 
 
-def set_password():
-    password = getpass("New playtest password: ")
+def set_password(site="grenville"):
+    password = getpass(f"New {site} password: ")
     if not password or len(password) > 128:
         raise SystemExit("Enter a password of 1 to 128 characters.")
     if password != getpass("Confirm password: "):
         raise SystemExit("Passwords do not match.")
-    target = Path("/etc/grenville-auth/password.hash")
+    target = Path(f"/etc/{site}-auth/password.hash")
     os.umask(0o077)
     tmp = target.with_suffix(".new")
     tmp.write_text(HASHER.hash(password))
     tmp.replace(target)
 
 
-def session_id(environ):
+def session_id(environ, cookie=COOKIE):
     cookies = SimpleCookie()
     try:
         cookies.load(environ.get("HTTP_COOKIE", ""))
     except CookieError:
         return ""
-    return cookies[COOKIE].value if COOKIE in cookies else ""
+    return cookies[cookie].value if cookie in cookies else ""
 
 
 class Playtest:
-    def __init__(self):
+    def __init__(self, site="grenville"):
+        self.cookie, self.login, self.logout, self.destination, page = SITES[site]
         self.verifier = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "password.hash").read_text().strip()
-        self.page = Path(__file__).with_name("invite.html").read_bytes()
+        self.page = Path(__file__).with_name(page).read_bytes()
         self.sessions = {}
         self.attempts = deque()
         self.lock = Lock()
@@ -62,7 +67,7 @@ class Playtest:
 
     def __call__(self, env, respond):
         method, path = env["REQUEST_METHOD"], env["PATH_INFO"]
-        token = session_id(env)
+        token = session_id(env, self.cookie)
 
         def reply(status, body=b"", headers=()):
             respond(status, [("Content-Type", "text/html; charset=utf-8"), *headers])
@@ -72,7 +77,7 @@ class Playtest:
             headers = [("Location", location)]
             if session is not None:
                 age = LIFETIME if session else 0
-                headers.append(("Set-Cookie", f"{COOKIE}={session}; Max-Age={age}; Path=/; Secure; HttpOnly; SameSite=Lax"))
+                headers.append(("Set-Cookie", f"{self.cookie}={session}; Max-Age={age}; Path=/; Secure; HttpOnly; SameSite=Lax"))
             return reply("303 See Other", headers=headers)
 
         now = monotonic()
@@ -83,17 +88,17 @@ class Playtest:
 
         if method in ("GET", "HEAD"):
             if path == "/check":
-                return reply("200 OK") if signed_in else redirect("/")
-            if path == "/":
-                return redirect("/download/") if signed_in else reply("200 OK", self.page)
-        if method != "POST" or path not in ("/", "/logout"):
+                return reply("200 OK") if signed_in else redirect(self.login)
+            if path == self.login:
+                return redirect(self.destination) if signed_in else reply("200 OK", self.page)
+        if method != "POST" or path not in (self.login, self.logout):
             return reply("404 Not Found")
         if env.get("HTTP_ORIGIN") != ORIGIN and env.get("HTTP_SEC_FETCH_SITE") != "same-origin":
-            return reply("403 Forbidden", b"Open the Grenville homepage and try again.")
-        if path == "/logout":
+            return reply("403 Forbidden", b"Open the sign-in page and try again.")
+        if path == self.logout:
             with self.lock:
                 self.sessions.pop(token, None)
-            return redirect("/", "")
+            return redirect(self.login, "")
 
         if env.get("CONTENT_TYPE", "").split(";")[0] != "application/x-www-form-urlencoded":
             return reply("415 Unsupported Media Type")
@@ -120,12 +125,16 @@ class Playtest:
             if len(self.sessions) >= 1024:
                 self.sessions.pop(next(iter(self.sessions)))
             self.sessions[session] = monotonic() + LIFETIME
-        return redirect("/download/", session)
+        return redirect(self.destination, session)
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--set-password"]:
-        set_password()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--site", choices=SITES, default="grenville")
+    parser.add_argument("--set-password", action="store_true")
+    args = parser.parse_args()
+    if args.set_password:
+        set_password(args.site)
     else:
-        serve(Playtest(), unix_socket="/run/grenville-auth/auth.sock", unix_socket_perms="660",
+        serve(Playtest(args.site), unix_socket=f"/run/{args.site}-auth/auth.sock", unix_socket_perms="660",
               threads=3, max_request_body_size=2048, max_request_header_size=16384)

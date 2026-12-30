@@ -29,3 +29,33 @@ ssh -t charles@directory.local 'sudo python3 -I -B /usr/local/lib/grenville-auth
 - The static site lives in `/srv/grenville-download/site/`. The ZIP lives in its parent directory. Keep server code and configuration outside the site directory.
 - `Caddyfile.template` represents `/etc/caddy/Caddyfile` with the old share path replaced by `__LEGACY__`. Preserve the actual path on the Pi when updating the routes.
 - When changing builds, update the filename in the Caddyfile and `../index.html`, including the build label, sizes and SHA-256 checksum. Validate the Caddyfile before restarting Caddy.
+
+## RickFiles storyboard
+
+The unlisted page is at `https://fieldwork.mynetgear.com/rickfiles/`. Unauthenticated requests to the page and its assets go to `/rickfiles/login`. It has a separate password hash, service, session store, and `__Host-rickfiles` cookie. Grenville credentials and sessions do not authorize RickFiles, and vice versa. Both sessions expire after 12 hours. The homepage remains Grenville.
+
+- The source checkout is `/home/charles/code/RickFiles-Storyboard` **on the Pi**.
+- `auth.py`, `../rickfiles-invite.html`, `publish_rickfiles.py`, and `rickfiles.caddy.template` are installed in `/usr/local/lib/rickfiles-auth/`.
+- `rickfiles-auth.service` is installed in `/etc/systemd/system/` and listens on `/run/rickfiles-auth/auth.sock`.
+- The root-only password hash lives at `/etc/rickfiles-auth/password.hash`. Keep passwords and hashes out of this repository.
+- Approved static files are copied to versioned `/srv/rickfiles-storyboard/releases/<release>/site/` directories. The Git checkout, README, dotfiles, and release manifest are not served.
+- `/etc/caddy/rickfiles.caddy` is imported inside the existing HTTPS site. It checks RickFiles authorization before serving any storyboard file.
+- The release generator creates CSP hashes for embedded script and style blocks. This preserves the self-contained viewer without enabling arbitrary inline JavaScript. Regenerate the configuration whenever the HTML changes.
+
+Change only the RickFiles password:
+
+```sh
+ssh -t charles@directory.local 'sudo python3 -I -B /usr/local/lib/rickfiles-auth/auth.py --site rickfiles --set-password && sudo systemctl restart rickfiles-auth'
+```
+
+To prepare a later release on the Pi, use a fresh release name:
+
+```sh
+sudo python3 -I -B /usr/local/lib/rickfiles-auth/publish_rickfiles.py \
+  /home/charles/code/RickFiles-Storyboard \
+  /srv/rickfiles-storyboard/releases/RELEASE_NAME
+```
+
+The generator copies only tracked files with static web/media extensions and creates `site/`, `rickfiles.caddy`, and `manifest.json` in the release. Review the manifest, set the release's group to `caddy` (directories `0750`, files `0640`), and back up the current `/etc/caddy/rickfiles.caddy` before installing the generated one. Validate the full Caddyfile before restarting Caddy; this installation has its admin API disabled. Keep the previous release and configuration until the new page, login, and direct asset requests have been checked.
+
+The initial storyboard contains no scenes or media. Updating its data or adding media is a separate content edit; publishing this page does not create sample scenes.
