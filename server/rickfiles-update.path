@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch for authenticated RickFiles update requests
+After=rickfiles-auth.service
+
+[Path]
+PathExists=/run/rickfiles-auth/update-request
+Unit=rickfiles-update.service
+
+[Install]
+WantedBy=multi-user.target

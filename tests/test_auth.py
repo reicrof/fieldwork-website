@@ -2,6 +2,7 @@
 import importlib.util
 import io
 import os
+import re
 from pathlib import Path
 import tempfile
 import unittest
@@ -24,14 +25,20 @@ class AuthTests(unittest.TestCase):
         root = Path(self.temp.name)
         for filename in ('invite.html', 'rickfiles-invite.html'):
             (root / filename).write_text('Sign in <!--LOGIN_MESSAGE-->')
+        (root / 'rickfiles-update.html').write_text('<main data-update-state="__STATE__"><input name="csrf" value="__CSRF__">__MESSAGE__ __DETAIL__</main>')
+        (root / 'rickfiles-update-poll.js').write_text('// polling fixture')
+        for name, value in (('UPDATE_REQUEST', root / 'update-request'), ('UPDATE_STATE', root / 'status.json')):
+            setting = patch.object(auth, name, value)
+            setting.start()
+            self.addCleanup(setting.stop)
         self.apps = {}
         with patch.dict(os.environ, CREDENTIALS_DIRECTORY=str(root)), patch.object(auth, '__file__', str(root / 'auth.py')):
             for site in auth.SITES:
                 (root / 'password.hash').write_text(self.hashes[site])
                 self.apps[site] = auth.Playtest(site)
 
-    def request(self, site, path, method='GET', password='', cookie='', origin=auth.ORIGIN):
-        body = urlencode({'password': password}).encode()
+    def request(self, site, path, method='GET', password='', cookie='', origin=auth.ORIGIN, fields=None):
+        body = urlencode({'password': password} if fields is None else fields).encode()
         env = {
             'REQUEST_METHOD': method, 'PATH_INFO': path, 'HTTP_COOKIE': cookie,
             'HTTP_ORIGIN': origin, 'HTTP_X_LOGIN_IP': '192.0.2.10',
@@ -100,6 +107,54 @@ class AuthTests(unittest.TestCase):
         response = self.request('rickfiles', '/rickfiles/login', 'HEAD')
         self.assertEqual(response['status'], 200)
         self.assertEqual(response['body'], b'')
+
+    def update_form(self):
+        cookie = self.login('rickfiles')
+        page = self.request('rickfiles', '/rickfiles/update', cookie=cookie)
+        csrf = re.search(rb'name="csrf" value="([^"]+)"', page['body']).group(1).decode()
+        return cookie, csrf
+
+    def test_update_requires_rickfiles_sign_in(self):
+        grenville = self.login('grenville')
+        page = self.request('rickfiles', '/rickfiles/update', cookie=grenville)
+        self.assertNotIn(b'name="csrf"', page['body'])
+        self.assertFalse(auth.UPDATE_REQUEST.exists())
+        response = self.request('rickfiles', '/rickfiles/update', 'POST', 'fixture-rickfiles')
+        self.assertEqual(response['headers']['Location'], '/rickfiles/update')
+        self.assertFalse(auth.UPDATE_REQUEST.exists())
+
+    def test_update_get_does_not_trigger_job(self):
+        cookie, csrf = self.update_form()
+        self.assertNotEqual(csrf, cookie.split('=')[1])
+        self.assertFalse(auth.UPDATE_REQUEST.exists())
+
+    def test_update_requires_same_origin_and_form_token(self):
+        cookie, csrf = self.update_form()
+        self.assertEqual(self.request('rickfiles', '/rickfiles/update', 'POST', cookie=cookie, fields={'csrf': 'invalid'})['status'], 403)
+        self.assertEqual(self.request('rickfiles', '/rickfiles/update', 'POST', cookie=cookie, fields={'csrf': csrf}, origin='https://example.org')['status'], 403)
+        self.assertFalse(auth.UPDATE_REQUEST.exists())
+
+    def test_update_only_creates_one_fixed_request(self):
+        cookie, csrf = self.update_form()
+        response = self.request('rickfiles', '/rickfiles/update', 'POST', cookie=cookie, fields={'csrf': csrf})
+        self.assertEqual(response['headers']['Location'], '/rickfiles/update')
+        self.assertEqual(auth.UPDATE_REQUEST.read_bytes(), b'')
+        created = auth.UPDATE_REQUEST.stat().st_ino
+        self.request('rickfiles', '/rickfiles/update', 'POST', cookie=cookie, fields={'csrf': csrf})
+        self.assertEqual(auth.UPDATE_REQUEST.stat().st_ino, created)
+        self.assertIn(b'data-update-state="queued"', self.request('rickfiles', '/rickfiles/update', cookie=cookie)['body'])
+
+    def test_update_script_requires_session(self):
+        self.assertEqual(self.request('rickfiles', '/rickfiles/update-poll.js')['status'], 401)
+        response = self.request('rickfiles', '/rickfiles/update-poll.js', cookie=self.login('rickfiles'))
+        self.assertEqual(response['status'], 200)
+        self.assertEqual(response['headers']['Content-Type'], 'application/javascript; charset=utf-8')
+
+    def test_update_cooldown(self):
+        cookie, csrf = self.update_form()
+        auth.UPDATE_STATE.write_text(auth.json.dumps({'state': 'success', 'message': 'Up to date', 'started_at': auth.time()}))
+        self.assertEqual(self.request('rickfiles', '/rickfiles/update', 'POST', cookie=cookie, fields={'csrf': csrf})['status'], 429)
+        self.assertFalse(auth.UPDATE_REQUEST.exists())
 
 
 if __name__ == '__main__':

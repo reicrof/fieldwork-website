@@ -20,13 +20,16 @@ class InlineHashes(HTMLParser):
         super().__init__(convert_charrefs=False)
         self.active = None
         self.parts = []
-        self.hashes = {'script': set(), 'style': set()}
+        self.hashes = {'script': set(), 'style': set(), 'style_attributes': set()}
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
-        if 'style' in attrs or any(name.startswith('on') for name in attrs):
-            raise ValueError('Move inline style attributes and event handlers to CSS/JavaScript before publishing.')
-        if tag in self.hashes and 'src' not in attrs:
+        if any(name.startswith('on') for name in attrs):
+            raise ValueError('Move inline event handlers to JavaScript before publishing.')
+        if 'style' in attrs:
+            digest = hashlib.sha256(attrs['style'].encode('utf-8')).digest()
+            self.hashes['style_attributes'].add("'sha256-" + base64.b64encode(digest).decode('ascii') + "'")
+        if tag in ('script', 'style') and 'src' not in attrs:
             self.active = tag
             self.parts = []
 
@@ -45,7 +48,7 @@ class InlineHashes(HTMLParser):
 def prepare(source, release):
     source = source.resolve(strict=True)
     release = release.absolute()
-    command = ['git', '-c', f'safe.directory={source}', '-C', str(source)]
+    command = ['git', '--no-optional-locks', '-c', f'safe.directory={source}', '-C', str(source)]
     tracked = subprocess.check_output([*command, 'ls-files', '-z']).decode('utf-8').split('\0')
     files = []
     for name in filter(None, tracked):
@@ -63,7 +66,7 @@ def prepare(source, release):
     if Path('index.html') not in files:
         raise ValueError('The checkout must contain a tracked index.html.')
 
-    hashes = {'script': set(), 'style': set()}
+    hashes = {'script': set(), 'style': set(), 'style_attributes': set()}
     for name in files:
         if name.suffix.lower() == '.html':
             parser = InlineHashes()
@@ -78,6 +81,8 @@ def prepare(source, release):
         "script-src 'self' " + ' '.join(sorted(hashes['script'])) + "; "
         "base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
     )
+    if hashes['style_attributes']:
+        policy += "; style-src-attr 'unsafe-hashes' " + ' '.join(sorted(hashes['style_attributes']))
 
     release.mkdir(parents=True, exist_ok=False)
     site = release / 'site'

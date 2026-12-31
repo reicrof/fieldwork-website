@@ -3,12 +3,14 @@
 handle @rickfiles {
 	route {
 		header Content-Security-Policy "__STORYBOARD_CSP__"
+		@rickfiles_control path /rickfiles/update /rickfiles/update-poll.js
+		header @rickfiles_control Content-Security-Policy "default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 		@rickfiles_slash path /rickfiles
 		redir @rickfiles_slash /rickfiles/ 308
 
 		@rickfiles_account {
 			method GET HEAD POST
-			path /rickfiles/login /rickfiles/logout
+			path /rickfiles/login /rickfiles/logout /rickfiles/update /rickfiles/update-poll.js
 		}
 		handle @rickfiles_account {
 			request_body {

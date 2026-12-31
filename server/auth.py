@@ -1,5 +1,8 @@
 """Independent password/session gates for Fieldwork pages. Only Caddy connects."""
 import argparse
+from datetime import datetime, timezone
+from html import escape
+import json
 import os
 import secrets
 from collections import deque
@@ -7,7 +10,7 @@ from getpass import getpass
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 from threading import Lock
-from time import monotonic
+from time import monotonic, time
 from urllib.parse import parse_qs
 
 from argon2 import PasswordHasher
@@ -22,6 +25,9 @@ SITES = {
     "grenville": (COOKIE, "/", "/logout", "/download/", "invite.html"),
     "rickfiles": ("__Host-rickfiles", "/rickfiles/login", "/rickfiles/logout", "/rickfiles/", "rickfiles-invite.html"),
 }
+UPDATE_PATH = "/rickfiles/update"
+UPDATE_REQUEST = Path("/run/rickfiles-auth/update-request")
+UPDATE_STATE = Path("/var/lib/rickfiles-deploy/status.json")
 
 
 def set_password(site="grenville"):
@@ -48,12 +54,44 @@ def session_id(environ, cookie=COOKIE):
 
 class Playtest:
     def __init__(self, site="grenville"):
+        self.site = site
         self.cookie, self.login, self.logout, self.destination, page = SITES[site]
         self.verifier = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "password.hash").read_text().strip()
         self.page = Path(__file__).with_name(page).read_bytes()
+        self.update_page = Path(__file__).with_name("rickfiles-update.html").read_text() if site == "rickfiles" else ""
+        self.update_script = Path(__file__).with_name("rickfiles-update-poll.js").read_bytes() if site == "rickfiles" else b""
         self.sessions = {}
+        self.update_tokens = {}
+        self.update_requested_at = 0
         self.attempts = deque()
         self.lock = Lock()
+
+    def update_state(self):
+        try:
+            state = json.loads(UPDATE_STATE.read_text())
+        except (OSError, ValueError):
+            state = {"state": "idle", "message": "Ready to check for updates."}
+        if UPDATE_REQUEST.exists():
+            state = {**state, "state": "queued", "message": "Update requested. This page will refresh when it is ready."}
+        return state
+
+    def render_update(self, token, state=None):
+        state = self.update_state() if state is None else state
+        with self.lock:
+            csrf = self.update_tokens.setdefault(token, secrets.token_urlsafe(32))
+        busy = state.get("state") in ("queued", "running")
+        revision = state.get("revision", "")[:12]
+        updated = state.get("completed_at")
+        detail = f"Published version: {revision}" if revision else ""
+        if updated:
+            detail += " · Last check: " + datetime.fromtimestamp(updated, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        return (self.update_page
+                .replace("__CSRF__", escape(csrf, quote=True))
+                .replace("__MESSAGE__", escape(state.get("message", "Ready to check for updates.")))
+                .replace("__DETAIL__", escape(detail))
+                .replace("__DISABLED__", "disabled" if busy else "")
+                .replace("__STATE__", escape(state.get("state", "idle"), quote=True))
+                .encode("utf-8"))
 
     def allow_attempt(self, ip):
         now = monotonic()
@@ -84,26 +122,69 @@ class Playtest:
         with self.lock:
             for expired in [key for key, expiry in self.sessions.items() if expiry <= now]:
                 del self.sessions[expired]
+                self.update_tokens.pop(expired, None)
             signed_in = token in self.sessions
+
+        if self.site == "rickfiles" and path == "/rickfiles/update-poll.js" and method in ("GET", "HEAD"):
+            if not signed_in:
+                return reply("401 Unauthorized")
+            respond("200 OK", [("Content-Type", "application/javascript; charset=utf-8")])
+            return [b"" if method == "HEAD" else self.update_script]
+
+        update_route = self.site == "rickfiles" and path == UPDATE_PATH
+        page = self.page
+        if update_route:
+            page = page.replace(b'action="/rickfiles/login"', b'action="/rickfiles/update"').replace(b"Open storyboard", b"Sign in to update")
+            if method in ("GET", "HEAD"):
+                return reply("200 OK", self.render_update(token) if signed_in else page)
+            if method == "POST" and signed_in:
+                if env.get("HTTP_ORIGIN") != ORIGIN:
+                    return reply("403 Forbidden")
+                if env.get("CONTENT_TYPE", "").split(";")[0] != "application/x-www-form-urlencoded":
+                    return reply("415 Unsupported Media Type")
+                body = env["wsgi.input"].read(2049)
+                if len(body) > 2048:
+                    return reply("413 Content Too Large")
+                try:
+                    csrf = parse_qs(body.decode("utf-8"), max_num_fields=1, errors="strict")["csrf"][0]
+                except (ValueError, KeyError):
+                    return reply("403 Forbidden")
+                state = self.update_state()
+                with self.lock:
+                    expected = self.update_tokens.get(token, "")
+                    if not expected or not secrets.compare_digest(csrf, expected):
+                        return reply("403 Forbidden")
+                    if state.get("state") in ("queued", "running"):
+                        return redirect(UPDATE_PATH)
+                    if time() - max(self.update_requested_at, state.get("started_at", 0)) < 60:
+                        return reply("429 Too Many Requests", b"Wait a minute before checking for another update.", [("Retry-After", "60")])
+                    try:
+                        descriptor = os.open(UPDATE_REQUEST, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                        os.close(descriptor)
+                    except FileExistsError:
+                        return redirect(UPDATE_PATH)
+                    self.update_requested_at = time()
+                return redirect(UPDATE_PATH)
 
         if method in ("GET", "HEAD"):
             if path == "/check":
                 return reply("200 OK") if signed_in else redirect(self.login)
             if path == self.login:
                 return redirect(self.destination) if signed_in else reply("200 OK", self.page)
-        if method != "POST" or path not in (self.login, self.logout):
+        if method != "POST" or path not in (self.login, self.logout) and not update_route:
             return reply("404 Not Found")
         if env.get("HTTP_ORIGIN") != ORIGIN and env.get("HTTP_SEC_FETCH_SITE") != "same-origin":
             return reply("403 Forbidden", b"Open the sign-in page and try again.")
         if path == self.logout:
             with self.lock:
                 self.sessions.pop(token, None)
+                self.update_tokens.pop(token, None)
             return redirect(self.login, "")
 
         if env.get("CONTENT_TYPE", "").split(";")[0] != "application/x-www-form-urlencoded":
             return reply("415 Unsupported Media Type")
         if not self.allow_attempt(env["HTTP_X_LOGIN_IP"]):
-            return reply("429 Too Many Requests", self.page.replace(
+            return reply("429 Too Many Requests", page.replace(
                 b"<!--LOGIN_MESSAGE-->", b"Too many attempts. Wait a minute and try again."
             ), [("Retry-After", "60")])
 
@@ -115,17 +196,20 @@ class Playtest:
             password = fields["password"][0]
             HASHER.verify(self.verifier, password)
         except (ValueError, KeyError, VerifyMismatchError):
-            return reply("401 Unauthorized", self.page.replace(
+            return reply("401 Unauthorized", page.replace(
                 b"<!--LOGIN_MESSAGE-->", b"Incorrect password. Check with your host and try again."
             ))
 
         session = secrets.token_urlsafe(32)
         with self.lock:
             self.sessions.pop(token, None)
+            self.update_tokens.pop(token, None)
             if len(self.sessions) >= 1024:
-                self.sessions.pop(next(iter(self.sessions)))
+                oldest = next(iter(self.sessions))
+                self.sessions.pop(oldest)
+                self.update_tokens.pop(oldest, None)
             self.sessions[session] = monotonic() + LIFETIME
-        return redirect(self.destination, session)
+        return redirect(UPDATE_PATH if update_route else self.destination, session)
 
 
 if __name__ == "__main__":

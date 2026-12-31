@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,nofollow,noarchive">
+  <title>Update RickFiles | Fieldwork</title>
+  <link rel="icon" href="/mark.svg">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/invite.css">
+  <script defer src="/rickfiles/update-poll.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand"><img src="/mark.svg" alt="" width="46" height="31">Fieldwork</div>
+    <a class="outline" href="/rickfiles/">Open storyboard</a>
+  </header>
+  <main data-update-state="__STATE__">
+    <div class="hero">
+      <p class="eyebrow">RickFiles</p>
+      <h1>Update storyboard</h1>
+      <p class="pitch">Fetch the latest saved version from Git and publish it here.</p>
+      <p id="update-status" role="status">__MESSAGE__</p>
+      <p id="update-detail">__DETAIL__</p>
+      <form class="invite action" action="/rickfiles/update" method="post">
+        <input type="hidden" name="csrf" value="__CSRF__">
+        <button type="submit" class="download" __DISABLED__>Update from Git</button>
+      </form>
+    </div>
+  </main>
+</body>
+</html>
